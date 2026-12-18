@@ -1,0 +1,32 @@
+{
+  "TopicName": "FogModeAlertsTopic",
+  "DisplayName": "Fog Mode Journey Alerts",
+  "DeliveryPolicy": {
+    "http": {
+      "defaultHealthyRetryPolicy": {
+        "minDelayTarget": 5,
+        "maxDelayTarget": 60,
+        "numRetries": 5,
+        "backoffFunction": "exponential"
+      }
+    }
+  },
+  "Subscriptions": [
+    {
+      "Protocol": "sms",
+      "FilterPolicyScope": "MessageAttributes",
+      "FilterPolicy": {
+        "channel": ["SMS"],
+        "riskLevel": ["HIGH", "CRITICAL"]
+      }
+    },
+    {
+      "Protocol": "https",
+      "Endpoint": "${BACKEND_WEBHOOK_URL}/api/internal/sns-webhook",
+      "FilterPolicyScope": "MessageAttributes",
+      "FilterPolicy": {
+        "channel": ["IN_APP", "ALL"]
+      }
+    }
+  ]
+}

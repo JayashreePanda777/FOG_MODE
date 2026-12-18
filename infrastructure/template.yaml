@@ -1,0 +1,156 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Fog Mode - Intelligent Multi-Leg Train Connection Protection System
+
+Globals:
+  Function:
+    Runtime: nodejs22.x
+    Timeout: 30
+    MemorySize: 256
+    Environment:
+      Variables:
+        DYNAMODB_MODE: aws
+        DYNAMODB_TABLE_NAME: !Ref FogModeMainTable
+        EVENTBRIDGE_BUS_NAME: !Ref FogModeEventBus
+        SNS_MODE: aws
+        SNS_ALERTS_TOPIC_ARN: !Ref FogModeAlertsTopic
+
+Resources:
+  FogModeMainTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: FogModeMain
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+        - AttributeName: GSI1PK
+          AttributeType: S
+        - AttributeName: GSI1SK
+          AttributeType: S
+        - AttributeName: GSI2PK
+          AttributeType: S
+        - AttributeName: GSI2SK
+          AttributeType: S
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: GSI1
+          KeySchema:
+            - AttributeName: GSI1PK
+              KeyType: HASH
+            - AttributeName: GSI1SK
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+        - IndexName: GSI2
+          KeySchema:
+            - AttributeName: GSI2PK
+              KeyType: HASH
+            - AttributeName: GSI2SK
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+      TimeToLiveSpecification:
+        AttributeName: TTL
+        Enabled: true
+
+  FogModeEventBus:
+    Type: AWS::Events::EventBus
+    Properties:
+      Name: FogModeEventBus
+
+  FogModeAlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: FogModeAlertsTopic
+      DisplayName: Fog Mode Alerts
+
+  FogModeLambdaDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: FogModeLambdaDLQ
+      MessageRetentionPeriod: 1209600
+
+  TrainMonitorLambda:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../backend/dist/lambdas/
+      Handler: trainMonitorHandler.handler
+      DeadLetterQueue:
+        Type: SQS
+        TargetArn: !GetAtt FogModeLambdaDLQ.Arn
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref FogModeMainTable
+        - EventBridgePutEventsPolicy:
+            EventBusName: !Ref FogModeEventBus
+      Events:
+        ScheduledMonitoringTick:
+          Type: Schedule
+          Properties:
+            Schedule: rate(2 minutes)
+            Enabled: true
+
+  ConnectionAssessorLambda:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../backend/dist/lambdas/
+      Handler: connectionAssessorHandler.handler
+      DeadLetterQueue:
+        Type: SQS
+        TargetArn: !GetAtt FogModeLambdaDLQ.Arn
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref FogModeMainTable
+        - EventBridgePutEventsPolicy:
+            EventBusName: !Ref FogModeEventBus
+      Events:
+        OnConnectionAssessmentRequested:
+          Type: EventBridgeRule
+          Properties:
+            EventBusName: !Ref FogModeEventBus
+            Pattern:
+              source:
+                - fogmode.monitoring
+              detail-type:
+                - ConnectionAssessmentRequested
+
+  AlertDispatcherLambda:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../backend/dist/lambdas/
+      Handler: alertDispatcherHandler.handler
+      DeadLetterQueue:
+        Type: SQS
+        TargetArn: !GetAtt FogModeLambdaDLQ.Arn
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref FogModeMainTable
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt FogModeAlertsTopic.TopicName
+      Events:
+        OnJourneyAlertTriggered:
+          Type: EventBridgeRule
+          Properties:
+            EventBusName: !Ref FogModeEventBus
+            Pattern:
+              source:
+                - fogmode.assessor
+              detail-type:
+                - JourneyAlertTriggered
+
+Outputs:
+  TableName:
+    Value: !Ref FogModeMainTable
+  EventBusName:
+    Value: !Ref FogModeEventBus
+  AlertsTopicArn:
+    Value: !Ref FogModeAlertsTopic
+  DLQUrl:
+    Value: !Ref FogModeLambdaDLQ

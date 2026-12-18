@@ -1,0 +1,55 @@
+{
+  "EventBusName": "FogModeEventBus",
+  "Rules": [
+    {
+      "Name": "FogModeScheduledMonitoringTick",
+      "ScheduleExpression": "rate(2 minutes)",
+      "State": "ENABLED",
+      "Description": "Triggers TrainMonitorLambda periodically to refresh active journeys",
+      "Targets": [
+        {
+          "Id": "TrainMonitorLambdaTarget",
+          "DetailType": "fogmode.monitoring.tick",
+          "RetryPolicy": {
+            "MaximumRetryAttempts": 3,
+            "MaximumEventAgeInSeconds": 300
+          }
+        }
+      ]
+    },
+    {
+      "Name": "FogModeConnectionAssessmentRule",
+      "EventPattern": {
+        "source": ["fogmode.monitoring"],
+        "detail-type": ["ConnectionAssessmentRequested"]
+      },
+      "State": "ENABLED",
+      "Targets": [
+        {
+          "Id": "ConnectionAssessorLambdaTarget",
+          "RetryPolicy": {
+            "MaximumRetryAttempts": 3,
+            "MaximumEventAgeInSeconds": 300
+          }
+        }
+      ]
+    },
+    {
+      "Name": "FogModeAlertDispatchRule",
+      "EventPattern": {
+        "source": ["fogmode.assessor"],
+        "detail-type": ["JourneyAlertTriggered"]
+      },
+      "State": "ENABLED",
+      "Targets": [
+        {
+          "Id": "AlertDispatcherLambdaTarget",
+          "RetryPolicy": {
+            "MaximumRetryAttempts": 5,
+            "MaximumEventAgeInSeconds": 600
+          }
+        }
+      ]
+    }
+  ]
+}
