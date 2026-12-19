@@ -33,6 +33,11 @@ export const ETAPredictionOutputSchema = z.object({
   modelVersion: z.string(),
   predictionSource: z.enum(['MOCK_ML_PLACEHOLDER', 'EXTERNAL_ML_SERVICE']),
   isMockPrediction: z.boolean(),
+
+  // Additional information returned by the Python ML service
+  predictionMethod: z.string().optional(),
+  isTrainedModelPrediction: z.boolean().optional(),
+  warning: z.string().nullable().optional(),
 });
 
 export const ConnectionRiskInputSchema = z.object({

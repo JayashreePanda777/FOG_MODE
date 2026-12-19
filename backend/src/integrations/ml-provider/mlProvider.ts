@@ -1,3 +1,4 @@
+
 import axios from 'axios';
 import { env } from '../../config/env';
 import { addMinutes, diffMinutes } from '../../utils/geo';
@@ -17,12 +18,6 @@ import {
   IMLPredictionProvider,
 } from './mlContracts';
 
-/**
- * Placeholder ML provider for development & UI testing.
- * IMPORTANT: This is NOT an actual ML model (no Random Forest, XGBoost, neural net, etc.).
- * It provides deterministic contract-compliant mock outputs clearly flagged with
- * `isMockPrediction: true` and `predictionSource: 'MOCK_ML_PLACEHOLDER'`.
- */
 class MockMLPredictionProvider implements IMLPredictionProvider {
   private readonly modelVersion = 'mock-contract-v0.1';
 
@@ -31,15 +26,16 @@ class MockMLPredictionProvider implements IMLPredictionProvider {
 
     const predictedArrival = addMinutes(input.scheduledArrival, input.reportedDelayMinutes);
     const remainingMinutes = Math.max(0, diffMinutes(predictedArrival, new Date().toISOString()));
-    const confidence = input.isDataStale ? 0.35 : 0.86;
 
     return ETAPredictionOutputSchema.parse({
       predictedArrival,
       estimatedRemainingMinutes: remainingMinutes,
-      predictionConfidence: confidence,
+      predictionConfidence: input.isDataStale ? 0.35 : 0.86,
       modelVersion: this.modelVersion,
       predictionSource: 'MOCK_ML_PLACEHOLDER',
       isMockPrediction: true,
+      predictionMethod: 'mock_estimate',
+      isTrainedModelPrediction: false,
     });
   }
 
@@ -52,8 +48,7 @@ class MockMLPredictionProvider implements IMLPredictionProvider {
         riskLevel: 'UNKNOWN',
         estimatedAvailableConnectionMinutes: 0,
         predictedDelayImpactMinutes: 0,
-        explanation:
-          'Train telemetry is stale or unavailable; cannot verify safe connection margin (estimated as UNKNOWN).',
+        explanation: 'Train telemetry is stale or unavailable; connection safety cannot be verified.',
         modelVersion: this.modelVersion,
         predictionSource: 'MOCK_ML_PLACEHOLDER',
         isMockPrediction: true,
@@ -66,8 +61,7 @@ class MockMLPredictionProvider implements IMLPredictionProvider {
         riskLevel: 'CRITICAL',
         estimatedAvailableConnectionMinutes: -999,
         predictedDelayImpactMinutes: 999,
-        explanation:
-          'Incoming train is reported as CANCELLED; immediate alternative routing is required.',
+        explanation: 'Incoming train is reported as cancelled; alternative routing is required.',
         modelVersion: this.modelVersion,
         predictionSource: 'MOCK_ML_PLACEHOLDER',
         isMockPrediction: true,
@@ -85,19 +79,19 @@ class MockMLPredictionProvider implements IMLPredictionProvider {
     if (totalSlack <= 0 || effectiveBuffer < 0) {
       riskLevel = 'CRITICAL';
       missProbability = 0.94;
-      explanation = `Mock estimate: Predicted arrival leaves ${totalSlack} min before departure, which is below the ${input.estimatedPlatformTransferMinutes} min transfer requirement.`;
+      explanation = `Mock estimate: only ${totalSlack} minutes remain before departure.`;
     } else if (effectiveBuffer < Math.max(5, Math.floor(minRequired * 0.5))) {
       riskLevel = 'HIGH';
       missProbability = 0.74;
-      explanation = `Mock estimate: Only ${totalSlack} min total window (${effectiveBuffer} min after transfer), below recommended ${minRequired} min safety buffer.`;
+      explanation = `Mock estimate: ${effectiveBuffer} minutes remain after transfer, below the required buffer.`;
     } else if (effectiveBuffer < minRequired + 10) {
       riskLevel = 'MODERATE';
       missProbability = 0.38;
-      explanation = `Mock estimate: ${totalSlack} min window gives a narrow margin after ${input.estimatedPlatformTransferMinutes} min transfer; monitor closely.`;
+      explanation = 'Mock estimate: the connection has a narrow safety margin.';
     } else {
       riskLevel = 'LOW';
       missProbability = 0.08;
-      explanation = `Mock estimate: ${totalSlack} min window provides comfortable margin over the ${minRequired} min required transfer buffer.`;
+      explanation = 'Mock estimate: the connection has a comfortable safety margin.';
     }
 
     return ConnectionRiskOutputSchema.parse({
@@ -115,18 +109,20 @@ class MockMLPredictionProvider implements IMLPredictionProvider {
   async rankAlternatives(rawInput: AlternativeRankingInput): Promise<AlternativeRankingOutput> {
     const input = AlternativeRankingInputSchema.parse(rawInput);
 
-    const rankedIds = input.candidates.map((c) => {
+    const rankedIds = input.candidates.map((candidate) => {
       let score = 50;
-      if (c.feasibilityStatus === 'FEASIBLE') score += 30;
-      else if (c.feasibilityStatus === 'TIGHT') score += 12;
-      else if (c.feasibilityStatus === 'UNVERIFIED') score += 5;
+
+      if (candidate.feasibilityStatus === 'FEASIBLE') score += 30;
+      else if (candidate.feasibilityStatus === 'TIGHT') score += 12;
+      else if (candidate.feasibilityStatus === 'UNVERIFIED') score += 5;
       else score -= 35;
 
-      score -= Math.min(20, Math.floor(c.estimatedDurationMinutes / 20));
-      score -= c.transferCount * 6;
-      score += Math.round(c.confidenceScore * 15);
+      score -= Math.min(20, Math.floor(candidate.estimatedDurationMinutes / 20));
+      score -= candidate.transferCount * 6;
+      score += Math.round(candidate.confidenceScore * 15);
+
       return {
-        alternativeId: c.alternativeId,
+        alternativeId: candidate.alternativeId,
         rankScore: Math.max(0, Math.min(100, score)),
       };
     });
@@ -142,9 +138,6 @@ class MockMLPredictionProvider implements IMLPredictionProvider {
   }
 }
 
-/**
- * HTTP adapter for future external Python/FastAPI/SageMaker ML inference microservice.
- */
 class ExternalMLServiceProvider implements IMLPredictionProvider {
   private readonly fallback = new MockMLPredictionProvider();
 
@@ -152,32 +145,91 @@ class ExternalMLServiceProvider implements IMLPredictionProvider {
     return env.mlServiceApiKey ? { 'x-api-key': env.mlServiceApiKey } : undefined;
   }
 
-  async predictArrivalTime(input: ETAPredictionInput): Promise<ETAPredictionOutput> {
-    if (!env.mlServiceUrl) return this.fallback.predictArrivalTime(input);
+  async predictArrivalTime(rawInput: ETAPredictionInput): Promise<ETAPredictionOutput> {
+    const input = ETAPredictionInputSchema.parse(rawInput);
+
+    if (!env.mlServiceUrl) {
+      return this.fallback.predictArrivalTime(input);
+    }
+
+    const now = new Date();
+    const scheduledArrival = new Date(input.scheduledArrival);
+
+    const schedLeftMin = Math.max(
+      0,
+      (scheduledArrival.getTime() - now.getTime()) / 60000,
+    );
+
+    const updateTimestamp = input.trainLocation?.lastUpdatedAt;
+    const updateAgeMin = updateTimestamp
+      ? Math.max(0, (now.getTime() - new Date(updateTimestamp).getTime()) / 60000)
+      : 999;
+
+    const request = {
+      dist_left_km: input.remainingDistanceKm,
+      recent_speed_kmh: null,
+      current_delay_min: input.reportedDelayMinutes,
+      sched_left_min: schedLeftMin,
+      stops_left: null,
+      hour: now.getUTCHours(),
+      weekday: now.getUTCDay(),
+      month: now.getUTCMonth() + 1,
+      fog: null,
+      update_age_min: updateAgeMin,
+      feed_is_stale: input.isDataStale,
+    };
+
     try {
-      const res = await axios.post(`${env.mlServiceUrl}/predict/eta`, input, {
-        headers: this.headers(),
-        timeout: 4000,
-      });
+      const response = await axios.post(
+        `${env.mlServiceUrl.replace(/\/+$/, '')}/predict/eta`,
+        request,
+        {
+          headers: this.headers(),
+          timeout: 10000,
+        },
+      );
+
+      const method = response.data.method;
+      const trainedPrediction = method === 'realtime_quantile_model';
+
       return ETAPredictionOutputSchema.parse({
-        ...res.data,
+        ...response.data,
         predictionSource: 'EXTERNAL_ML_SERVICE',
         isMockPrediction: false,
+        predictionMethod: method ?? 'unknown',
+        isTrainedModelPrediction: trainedPrediction,
+        warning:
+          response.data.warning ??
+          (!trainedPrediction
+            ? 'The trained real-time model was not used. A timetable-based fallback estimate was returned.'
+            : null),
       });
-    } catch {
+    } catch (error) {
+      const message = axios.isAxiosError(error)
+        ? error.message
+        : 'Unknown ML service error';
+
+      console.error('[ML] ETA service request failed:', message);
+
+      // Preserve the existing application fallback, but label it honestly.
       return this.fallback.predictArrivalTime(input);
     }
   }
 
   async predictConnectionRisk(input: ConnectionRiskInput): Promise<ConnectionRiskOutput> {
-    if (!env.mlServiceUrl) return this.fallback.predictConnectionRisk(input);
+    if (!env.mlServiceUrl) {
+      return this.fallback.predictConnectionRisk(input);
+    }
+
     try {
-      const res = await axios.post(`${env.mlServiceUrl}/predict/connection-risk`, input, {
-        headers: this.headers(),
-        timeout: 4000,
-      });
+      const response = await axios.post(
+        `${env.mlServiceUrl.replace(/\/+$/, '')}/predict/connection-risk`,
+        input,
+        { headers: this.headers(), timeout: 10000 },
+      );
+
       return ConnectionRiskOutputSchema.parse({
-        ...res.data,
+        ...response.data,
         predictionSource: 'EXTERNAL_ML_SERVICE',
         isMockPrediction: false,
       });
@@ -187,14 +239,19 @@ class ExternalMLServiceProvider implements IMLPredictionProvider {
   }
 
   async rankAlternatives(input: AlternativeRankingInput): Promise<AlternativeRankingOutput> {
-    if (!env.mlServiceUrl) return this.fallback.rankAlternatives(input);
+    if (!env.mlServiceUrl) {
+      return this.fallback.rankAlternatives(input);
+    }
+
     try {
-      const res = await axios.post(`${env.mlServiceUrl}/predict/rank-alternatives`, input, {
-        headers: this.headers(),
-        timeout: 4000,
-      });
+      const response = await axios.post(
+        `${env.mlServiceUrl.replace(/\/+$/, '')}/predict/rank-alternatives`,
+        input,
+        { headers: this.headers(), timeout: 10000 },
+      );
+
       return AlternativeRankingOutputSchema.parse({
-        ...res.data,
+        ...response.data,
         predictionSource: 'EXTERNAL_ML_SERVICE',
         isMockPrediction: false,
       });
