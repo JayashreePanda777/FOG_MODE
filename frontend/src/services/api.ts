@@ -14,8 +14,7 @@ import type {
   User,
 } from '../types';
 
-const baseURL = import.meta.env.VITE_API_BASE_URL || '/api';
-
+const baseURL = import.meta.env.VITE_API_BASE_URL || 'https://fog-mode-srfz.onrender.com/api';
 export const apiClient = axios.create({
   baseURL,
   timeout: 15000,
